@@ -1,3 +1,20 @@
+"""
+Durations of monotone price trends in four stock indices.
+
+A trend is a maximal run of consecutive closing prices that never go down
+(uptrend) or never go up (downtrend). Its duration is the number of daily
+steps in the run.
+
+For each index and direction the script:
+  - plots the duration histograms and their CCDF,
+  - fits a geometric distribution (p = 1 / mean duration) and an
+    exponential curve to the histogram counts,
+  - computes chi-squared tests, RMSE and bootstrap errors (fixed seed),
+  - writes the results to geometric_fit_results.csv and
+    exponential_fit_results.csv.
+
+Outputs go to the folder trend_duration_distribution_plots/.
+"""
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy import stats
@@ -7,10 +24,10 @@ import pickle
 import warnings
 import yfinance as yf
 from scipy.stats import geom
-from scipy.optimize import curve_fit
 from sklearn.metrics import r2_score
 
 def fs_floor(figsize):
+    """Smallest legend font size allowed for a figure of the given size (inches)."""
     w = figsize[0]
     if w >= 14: return 14.0
     if w >= 9:  return 13.0
@@ -19,8 +36,7 @@ def fs_floor(figsize):
 
 def smart_legend(ax, fig, loc="best", ncol=1, title=None,
                  fs_min=14.0, fs_max=26.0, fs_step=0.5):
-    import matplotlib.pyplot as plt
-    import numpy as np
+    """Place the legend in the emptiest corner of the axes, shrinking the font until it fits."""
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
     ax_inv   = ax.transAxes.inverted()
@@ -101,10 +117,6 @@ def smart_legend(ax, fig, loc="best", ncol=1, title=None,
 
 
 warnings.filterwarnings('ignore')
-warnings.filterwarnings('ignore', message='invalid value encountered in log')
-warnings.filterwarnings('ignore', message='invalid value encountered in sqrt')
-warnings.filterwarnings('ignore', message='divide by zero encountered in divide')
-warnings.filterwarnings('ignore', message='Optimal parameters not found')
 
 # Plot style configuration
 plt.style.use('seaborn-v0_8-whitegrid')
@@ -123,7 +135,13 @@ plt.rcParams.update({
 ASCENDING_COLOR = '#2ca02c'  # Green
 DESCENDING_COLOR = '#d62728' # Red
 
+# Fixed seed for all bootstrap errors.
+BOOTSTRAP_SEED = 173
+
+OUTPUT_DIR = 'trend_duration_distribution_plots'
+
 def download_financial_data():
+    """Load the cached closing prices (downloading missing ones) and keep the common date range."""
     indices = {'DJIA': '^DJI', 'DAX': '^GDAXI', 'IPC': '^MXX', 'Nikkei': '^N225'}
     date_ranges = {
         'DJIA': ('1991-08-11', '2023-12-31'), 'DAX': ('1991-08-11', '2023-12-30'),
@@ -198,6 +216,7 @@ def download_financial_data():
 # --- Trend Analysis Functions ---
 
 def identify_trends(prices):
+    """Maximal runs of prices that never go down (direction 1) or never go up (direction -1)."""
     trends = []
     i = 0
     while i < len(prices) - 1:
@@ -219,6 +238,7 @@ def identify_trends(prices):
     return trends
 
 def enrich_trend_data(prices, trends_list):
+    """Duration, log-return and log-return per day of every trend."""
     enriched_trends = []
     for trend in trends_list:
         start_idx, end_idx = trend['start'], trend['end']
@@ -242,8 +262,8 @@ def enrich_trend_data(prices, trends_list):
 
 
 def precompute_trend_data(all_prices_data):
+    """Table of trends for every index."""
     all_trends_by_index = {}
-    all_trend_sequences_by_index = {}
     for index_name, prices_series in all_prices_data.items():
         prices_series_cleaned = prices_series.dropna()
         if prices_series_cleaned.empty:
@@ -261,11 +281,12 @@ def precompute_trend_data(all_prices_data):
         df_trends_current_index = pd.DataFrame(enriched_trends)
         df_trends_current_index['index_name'] = index_name
         all_trends_by_index[index_name] = df_trends_current_index
-    return all_trends_by_index, all_trend_sequences_by_index
+    return all_trends_by_index
 
 # --- Auxiliary Functions ---
 
 def calculate_rmse(observed_freq, expected_freq):
+    """Root-mean-square difference between observed and expected counts."""
     if len(observed_freq) == 0 or len(expected_freq) == 0:
         return np.nan
     valid_indices = ~(np.isnan(observed_freq) | np.isinf(observed_freq) | np.isnan(expected_freq) | np.isinf(expected_freq))
@@ -277,14 +298,6 @@ def calculate_rmse(observed_freq, expected_freq):
 
 # --- Plotting Functions ---
 
-def _add_statistical_summary_to_plot(ax, data, geom_fit_params=None, geom_fit_rmse=None, geom_chi2=None, geom_chi2_p=None):
-    if data is None or len(data) < 2:
-        return
-    
-    handles, labels = ax.get_legend_handles_labels()
-    smart_legend(ax, plt.gcf(), loc='upper right', fs_min=fs_floor(plt.gcf().get_size_inches()))
-
-
 def exponential_model(x, a, b):
     """Exponential model: y = a * exp(-b * x)"""
     return a * np.exp(-b * x)
@@ -293,12 +306,10 @@ def fit_exponential_to_duration(data):
     """
     Fits y = a * exp(-b * x) to histogram counts of discrete duration data.
 
-    Strategy:
-    - Fit is done in log-space (log-linear regression) to be consistent
-      with log-scale visualization and to weight tail equally.
-    - Poisson weights (1/sqrt(count)) are used since counts follow Poisson.
-    - Goodness-of-fit uses chi-squared (standard for count/frequency data).
-    - R² is also returned but over all bins (including zeros) for reference.
+    - The fit is a weighted linear regression of log(count) on duration.
+    - Weights come from the Poisson error of each count.
+    - Goodness of fit: chi-squared test on the bins with expected count >= 1.
+    - R² over all bins (including empty ones) is also returned.
     """
     try:
         # --- Build histogram with one bin per integer value ---
@@ -307,7 +318,7 @@ def fit_exponential_to_duration(data):
         bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2  # integer values
 
         # --- Fit in log-space using only bins with count > 0 ---
-        # log(y) = log(a) - b*x  →  linear regression on (x, log(y))
+        # log(y) = log(a) - b*x, a linear regression on (x, log(y))
         non_zero_mask = counts > 0
         x_fit = bin_centers[non_zero_mask]
         y_fit = counts[non_zero_mask]
@@ -317,13 +328,9 @@ def fit_exponential_to_duration(data):
 
         log_y = np.log(y_fit)
 
-        # Poisson weights: variance of count ~ count, so weight = 1/sqrt(count)
-        # In log-space: sigma_log(y) ≈ 1/sqrt(count)  (by error propagation)
-        weights = 1.0 / np.sqrt(y_fit)   # Poisson uncertainty propagated to log-space
-
-        # Weighted linear regression: log(y) = log(a) - b*x
-        # Using numpy's polyfit with weights
-        coeffs, cov_matrix = np.polyfit(x_fit, log_y, deg=1, w=1.0/weights, cov=True)
+        # Poisson counts: sigma of log(count) is about 1/sqrt(count), so polyfit gets w = sqrt(count)
+        sigma_log = 1.0 / np.sqrt(y_fit)
+        coeffs, cov_matrix = np.polyfit(x_fit, log_y, deg=1, w=1.0/sigma_log, cov=True)
         b = -coeffs[0]          # slope is -b
         log_a = coeffs[1]
         a = np.exp(log_a)
@@ -333,11 +340,10 @@ def fit_exponential_to_duration(data):
         log_a_error = np.sqrt(cov_matrix[1, 1])
         a_error = a * log_a_error   # error propagation: sigma_a = a * sigma_log(a)
 
-        # --- Chi-squared goodness-of-fit (over ALL bins, including zeros) ---
-        # This is the correct metric for count data
+        # --- Chi-squared goodness of fit ---
         y_expected_all = exponential_model(bin_centers, a, b)
 
-        # Only include bins where expected >= 1 (standard requirement for chi-squared)
+        # Use only the bins with expected count >= 1
         valid_mask = y_expected_all >= 1
         if np.sum(valid_mask) < 2:
             chi2_stat, chi2_p_value = np.nan, np.nan
@@ -352,7 +358,7 @@ def fit_exponential_to_duration(data):
         y_expected_nz = exponential_model(x_fit, a, b)
         rmse = np.sqrt(np.mean((y_fit - y_expected_nz) ** 2))
 
-        # --- R² over ALL bins (for reference only, not primary metric) ---
+        # --- R² over all bins ---
         y_expected_all_r2 = exponential_model(bin_centers, a, b)
         r2 = r2_score(counts, y_expected_all_r2)
 
@@ -372,10 +378,12 @@ def fit_exponential_to_duration(data):
 
 def fit_geometric_to_duration(data):
     """
-    Fits a geometric distribution to discrete duration data and computes goodness-of-fit metrics.
-    - DOF is corrected (n-2) because p is estimated from data.
-    - Tail grouping is used for chi-squared instead of renormalization.
-    - Full range is used instead of truncation.
+    Fit a geometric distribution to discrete duration data and compute
+    goodness-of-fit metrics.
+    - p = 1 / mean duration.
+    - Chi-squared test: durations whose expected count is below 1 are
+      grouped into one tail cell; one degree of freedom is removed for p.
+    - The RMSE uses the full range of durations.
     """
     if len(data) < 2 or not np.all(data > 0):
         return None, None, None, None, None, None
@@ -386,18 +394,19 @@ def fit_geometric_to_duration(data):
         if sample_mean <= 0:
             return None, None, None, None, None, None
 
-        # MLE / method of moments: p = 1/mean for geom starting at 1
+        # p = 1/mean (geometric distribution starting at 1)
         p_est = min(max(1.0 / sample_mean, 1e-10), 1.0)
         params = (0, p_est)
 
-        # Observed and expected frequencies over ENTIRE real range
+        # Observed and expected frequencies for every duration from 1 to max
         max_val = int(np.max(data))
         values_range = range(1, max_val + 1)
 
         observed_freq = np.array([np.sum(data == val) for val in values_range], dtype=float)
         expected_freq = np.array([geom.pmf(val, p_est) * len(data) for val in values_range])
 
-        # Group tail: bins with expected < 1 are accumulated in the last valid bin
+        # Group the tail: durations with expected count < 1 form one extra cell,
+        # or are added to the last cell if that extra cell would expect < 1
         valid_mask = expected_freq >= 1
         if np.sum(valid_mask) >= 2:
             obs_valid = observed_freq[valid_mask]
@@ -420,22 +429,23 @@ def fit_geometric_to_duration(data):
         else:
             chi2_stat, chi2_p_value = np.nan, np.nan
 
-        # RMSE over the whole range (untruncated)
+        # RMSE over the full range of durations
         rmse_val = calculate_rmse(observed_freq, expected_freq)
 
-        # Bootstrap for p error
+        # Bootstrap error of p (fixed seed)
         n_bootstrap = 100
+        rng = np.random.default_rng(BOOTSTRAP_SEED)
         bootstrap_ps = []
         for _ in range(n_bootstrap):
             try:
-                bs = np.random.choice(data, size=len(data), replace=True)
+                bs = rng.choice(data, size=len(data), replace=True)
                 bs_p = min(max(1.0 / np.mean(bs), 1e-10), 1.0)
                 bootstrap_ps.append(bs_p)
             except:
                 continue
 
         p_error = np.std(bootstrap_ps) if bootstrap_ps else np.nan
-        param_errors = [0, p_error]  # loc no tiene error, solo p
+        param_errors = [0, p_error]  # loc is fixed at 0; only p has an error
 
         return params, param_errors, chi2_stat, chi2_p_value, rmse_val, (observed_freq, expected_freq, values_range)
 
@@ -443,12 +453,12 @@ def fit_geometric_to_duration(data):
         print(f"  Error in fit_geometric_to_duration: {e}")
         return None, None, None, None, None, None
 
-def plot_trend_duration_distribution(all_trends_by_index, save_path='plots_trend_acceleration', index_name="", plot_number=1):
+def plot_trend_duration_distribution(all_trends_by_index, save_path=OUTPUT_DIR, index_name="", plot_number=1):
     """
     Generates a single plot with two subplots showing the duration distribution of
     ascending and descending trends with geometric fits.
     """
-    output_folder_idx = os.path.join(save_path, index_name)
+    output_folder_idx = save_path
     if not os.path.exists(output_folder_idx):
         os.makedirs(output_folder_idx)
     fig, axes = plt.subplots(1, 2, figsize=(20, 8))
@@ -470,12 +480,11 @@ def plot_trend_duration_distribution(all_trends_by_index, save_path='plots_trend
             label_up = f'Geometric Fit (p={p:.3f}±{p_error_up:.3f})' if pd.notna(p_error_up) else f'Geometric Fit (p={p:.3f})'
             discrete_x = np.arange(1, int(up_durations.max()) + 1)
             pmf_values = geom.pmf(discrete_x, p) * len(up_durations)  # Scale to frequency
-            ax_up.bar(discrete_x, pmf_values, alpha=0.6, color='red', width=0.4, label=label_up)
-            
-        _add_statistical_summary_to_plot(ax_up, up_durations, geom_fit_params=geom_params_up, geom_fit_rmse=rmse_up, geom_chi2=chi2_up, geom_chi2_p=chi2_p_up)
+            ax_up.bar(discrete_x, pmf_values, alpha=0.6, color='blue', width=0.4, label=label_up)
+
     else:
         ax_up.text(0.5, 0.5, 'No ascending trends found', ha='center', va='center', transform=ax_up.transAxes)
-    ax_up.set_title('(a) Uptrends', fontsize=30)
+    ax_up.set_title(f'{index_name} - Uptrends', fontsize=30)
     ax_up.set_xlabel('Trend Duration (Days)', fontsize=28)
     ax_up.set_ylabel('Frequency (log)', fontsize=28)
     ax_up.set_yscale('log')
@@ -492,12 +501,11 @@ def plot_trend_duration_distribution(all_trends_by_index, save_path='plots_trend
             label_down = f'Geometric Fit (p={p:.3f}±{p_error_down:.3f})' if pd.notna(p_error_down) else f'Geometric Fit (p={p:.3f})'
             discrete_x = np.arange(1, int(down_durations.max()) + 1)
             pmf_values = geom.pmf(discrete_x, p) * len(down_durations)
-            ax_down.bar(discrete_x, pmf_values, alpha=0.6, color='red', width=0.4, label=label_down)
-            
-        _add_statistical_summary_to_plot(ax_down, down_durations, geom_fit_params=geom_params_down, geom_fit_rmse=rmse_down, geom_chi2=chi2_down, geom_chi2_p=chi2_p_down)
+            ax_down.bar(discrete_x, pmf_values, alpha=0.6, color='blue', width=0.4, label=label_down)
+
     else:
         ax_down.text(0.5, 0.5, 'No descending trends found', ha='center', va='center', transform=ax_down.transAxes)
-    ax_down.set_title('(b) Downtrends', fontsize=30)
+    ax_down.set_title(f'{index_name} - Downtrends', fontsize=30)
     ax_down.set_xlabel('Trend Duration (Days)', fontsize=28)
     ax_down.set_ylabel('Frequency (log)', fontsize=28)
     ax_down.set_yscale('log')
@@ -509,12 +517,12 @@ def plot_trend_duration_distribution(all_trends_by_index, save_path='plots_trend
     plt.savefig(f'{output_folder_idx}/{plot_filename}', dpi=300, bbox_inches='tight')
     plt.close()
 
-def plot_trend_duration_distribution_exponential_fit(all_trends_by_index, save_path='plots_trend_acceleration', index_name="", plot_number=2):
+def plot_trend_duration_distribution_exponential_fit(all_trends_by_index, save_path=OUTPUT_DIR, index_name="", plot_number=2):
     """
     Generates a single plot with two subplots showing the duration distribution of
     ascending and descending trends as scatter points with exponential fits.
     """
-    output_folder_idx = os.path.join(save_path, index_name)
+    output_folder_idx = save_path
     if not os.path.exists(output_folder_idx):
         os.makedirs(output_folder_idx)
     
@@ -550,14 +558,14 @@ def plot_trend_duration_distribution_exponential_fit(all_trends_by_index, save_p
             label_up = (f'Exp. Fit: a={a:.1f}±{a_error_up:.1f}, b={b:.3f}±{b_error_up:.3f}')
             ax_up.plot(x_fit, y_fit, 'r-', linewidth=2, label=label_up)
 
-            # Metrics are saved in the csv, removed from the plot
+            # Fit metrics go to the CSV, not to the plot
             
         else:
             print(f"  Warning: Exponential fit failed for ascending trends in {index_name}")
     else:
         ax_up.text(0.5, 0.5, 'No ascending trends found', ha='center', va='center', transform=ax_up.transAxes)
     
-    ax_up.set_title('(a) Uptrends', fontsize=30)
+    ax_up.set_title(f'{index_name} - Uptrends', fontsize=30)
     ax_up.set_xlabel('Trend Duration (Days)', fontsize=28)
     ax_up.set_ylabel('Frequency (log)', fontsize=28)
     ax_up.set_yscale('log')
@@ -588,12 +596,12 @@ def plot_trend_duration_distribution_exponential_fit(all_trends_by_index, save_p
             label_down = (f'Exp. Fit: a={a:.1f}±{a_error_down:.1f}, b={b:.3f}±{b_error_down:.3f}')
             ax_down.plot(x_fit, y_fit, 'r-', linewidth=2, label=label_down)
 
-            # Metrics are saved in the csv, removed from the plot
+            # Fit metrics go to the CSV, not to the plot
             
     else:
         ax_down.text(0.5, 0.5, 'No descending trends found', ha='center', va='center', transform=ax_down.transAxes)
     
-    ax_down.set_title('(b) Downtrends', fontsize=30)
+    ax_down.set_title(f'{index_name} - Downtrends', fontsize=30)
     ax_down.set_xlabel('Trend Duration (Days)', fontsize=28)
     ax_down.set_ylabel('Frequency (log)', fontsize=28)
     ax_down.set_yscale('log')
@@ -607,10 +615,104 @@ def plot_trend_duration_distribution_exponential_fit(all_trends_by_index, save_p
     plt.close()
 
 
+def _plot_duration_hist_panel(ax, fig, durations, color, index_name, direction_label):
+    """
+    Plots the histogram of the trend durations together with the geometric fit,
+    as in plot_trend_duration_distribution.
+    """
+    bins = np.arange(durations.min(), durations.max() + 2) - 0.5
+    ax.hist(durations, bins=bins, density=False, alpha=0.7, color=color, edgecolor='black', label=direction_label)
+    geom_params, geom_errors, _, _, _, _ = fit_geometric_to_duration(durations)
+    if geom_params is not None:
+        p = geom_params[1]
+        p_error = geom_errors[1] if geom_errors is not None and len(geom_errors) > 1 else np.nan
+        label = f'Geometric Fit (p={p:.2f}±{p_error:.2f})' if pd.notna(p_error) else f'Geometric Fit (p={p:.2f})'
+        discrete_x = np.arange(1, int(durations.max()) + 1)
+        pmf_values = geom.pmf(discrete_x, p) * len(durations)
+        ax.bar(discrete_x, pmf_values, alpha=0.6, color='blue', width=0.4, label=label)
+    ax.set_title(f'{index_name} - {direction_label}', fontsize=30)
+    ax.set_xlabel('Trend Duration (Days)', fontsize=28)
+    ax.set_ylabel('Frequency (log)', fontsize=28)
+    ax.set_yscale('log')
+    smart_legend(ax, fig, loc='upper right', fs_min=fs_floor((20, 8)))
+    ax.tick_params(axis='both', which='major', labelsize=22)
+    ax.grid(True, which="both", ls="--", alpha=0.3)
+
+
+def plot_trend_duration_distribution_all_indices(all_trends_by_index, save_path=OUTPUT_DIR,
+                                                 indices_order=('DJIA', 'DAX', 'IPC', 'Nikkei')):
+    """
+    Generates the combined 4x2 figure with the duration
+    histograms and geometric fits (uptrends on the left, downtrends on the right).
+    """
+    indices = [idx for idx in indices_order if idx in all_trends_by_index]
+    if not indices:
+        return
+    fig, axes = plt.subplots(len(indices), 2, figsize=(20, 8 * len(indices)), squeeze=False)
+    for row, index_name in enumerate(indices):
+        df = all_trends_by_index[index_name]
+        for col, (direction_val, color, direction_label) in enumerate([(1, ASCENDING_COLOR, 'Uptrends'),
+                                                                       (-1, DESCENDING_COLOR, 'Downtrends')]):
+            durations = df.query(f'direction == {direction_val}')['duration'].values
+            if len(durations) > 0:
+                _plot_duration_hist_panel(axes[row, col], fig, durations, color, index_name, direction_label)
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_path, 'plot_all_indices_trend_duration_distribution.png'), dpi=300, bbox_inches='tight')
+    plt.close()
+
+
+def _plot_duration_ccdf_panel(ax, fig, durations, color, index_name, direction_label):
+    """
+    Plots the empirical CCDF P(D >= k) of the trend durations together with the
+    geometric fit, P(D >= k) = (1 - p)^(k - 1), using the same p as the histogram fit.
+    """
+    durations = np.round(durations).astype(int)
+    k_values = np.arange(1, int(durations.max()) + 1)
+    ccdf = np.array([np.mean(durations >= k) for k in k_values])
+    ax.plot(k_values, ccdf, 'o', color=color, markersize=12, markeredgecolor='black',
+            markeredgewidth=0.8, alpha=0.85, label=direction_label)
+    geom_params, geom_errors, _, _, _, _ = fit_geometric_to_duration(durations)
+    if geom_params is not None:
+        p = geom_params[1]
+        p_error = geom_errors[1] if geom_errors is not None and len(geom_errors) > 1 else np.nan
+        label = f'Geometric Fit (p={p:.2f}±{p_error:.2f})' if pd.notna(p_error) else f'Geometric Fit (p={p:.2f})'
+        x_fit = np.linspace(1, durations.max(), 200)
+        ax.plot(x_fit, (1 - p) ** (x_fit - 1), '-', color='blue', linewidth=2.5, alpha=0.7, label=label)
+    ax.set_title(f'{index_name} - {direction_label}', fontsize=30)
+    ax.set_xlabel('Trend Duration (Days)', fontsize=28)
+    ax.set_ylabel(r'CCDF $P(D \geq k)$ (log)', fontsize=28)
+    ax.set_yscale('log')
+    smart_legend(ax, fig, loc='upper right', fs_min=fs_floor((20, 8)))
+    ax.tick_params(axis='both', which='major', labelsize=22)
+    ax.grid(True, which="both", ls="--", alpha=0.3)
+
+
+def plot_trend_duration_ccdf_all_indices(all_trends_by_index, save_path=OUTPUT_DIR,
+                                         indices_order=('DJIA', 'DAX', 'IPC', 'Nikkei')):
+    """
+    Generates the combined 4x2 figure with the empirical CCDF of trend durations
+    (uptrends on the left, downtrends on the right) and the geometric fits.
+    """
+    indices = [idx for idx in indices_order if idx in all_trends_by_index]
+    if not indices:
+        return
+    fig, axes = plt.subplots(len(indices), 2, figsize=(20, 8 * len(indices)), squeeze=False)
+    for row, index_name in enumerate(indices):
+        df = all_trends_by_index[index_name]
+        for col, (direction_val, color, direction_label) in enumerate([(1, ASCENDING_COLOR, 'Uptrends'),
+                                                                       (-1, DESCENDING_COLOR, 'Downtrends')]):
+            durations = df.query(f'direction == {direction_val}')['duration'].values
+            if len(durations) > 0:
+                _plot_duration_ccdf_panel(axes[row, col], fig, durations, color, index_name, direction_label)
+    plt.tight_layout()
+    plt.savefig(os.path.join(save_path, 'plot_all_indices_trend_duration_ccdf.png'), dpi=300, bbox_inches='tight')
+    plt.close()
 
 
 
-def export_geometric_fit_to_csv(all_trends_by_index, save_path='plots_trend_acceleration'):
+
+
+def export_geometric_fit_to_csv(all_trends_by_index, save_path=OUTPUT_DIR):
     """
     Export geometric fit parameters and statistical metrics to a CSV file.
 
@@ -651,8 +753,9 @@ def export_geometric_fit_to_csv(all_trends_by_index, save_path='plots_trend_acce
             sample_skew   = float(stats.skew(durations))
             sample_kurt   = float(stats.kurtosis(durations, fisher=True))
 
-            # Bootstrap error for mean
-            bs_means = [np.mean(np.random.choice(durations, size=len(durations), replace=True))
+            # Bootstrap error of the mean (fixed seed)
+            rng = np.random.default_rng(BOOTSTRAP_SEED)
+            bs_means = [np.mean(rng.choice(durations, size=len(durations), replace=True))
                         for _ in range(n_bootstrap)]
             mean_error = float(np.std(bs_means))
 
@@ -667,7 +770,7 @@ def export_geometric_fit_to_csv(all_trends_by_index, save_path='plots_trend_acce
                 bs_rmses = []
                 for _ in range(n_bootstrap):
                     try:
-                        bs = np.round(np.random.choice(durations, size=len(durations), replace=True)).astype(int)
+                        bs = np.round(rng.choice(durations, size=len(durations), replace=True)).astype(int)
                         bs_mean = np.mean(bs)
                         if bs_mean > 0:
                             bs_p = min(max(1.0 / bs_mean, 1e-10), 1.0)
@@ -718,7 +821,7 @@ def export_geometric_fit_to_csv(all_trends_by_index, save_path='plots_trend_acce
     return csv_path
 
 
-def export_exponential_fit_to_csv(all_trends_by_index, save_path='plots_trend_acceleration'):
+def export_exponential_fit_to_csv(all_trends_by_index, save_path=OUTPUT_DIR):
     """
     Export exponential fit parameters and statistical metrics to a CSV file.
 
@@ -760,8 +863,9 @@ def export_exponential_fit_to_csv(all_trends_by_index, save_path='plots_trend_ac
             sample_skew   = float(stats.skew(durations))
             sample_kurt   = float(stats.kurtosis(durations, fisher=True))
 
-            # Bootstrap error for mean
-            bs_means = [np.mean(np.random.choice(durations, size=len(durations), replace=True))
+            # Bootstrap error of the mean (fixed seed)
+            rng = np.random.default_rng(BOOTSTRAP_SEED)
+            bs_means = [np.mean(rng.choice(durations, size=len(durations), replace=True))
                         for _ in range(n_bootstrap)]
             mean_error = float(np.std(bs_means))
 
@@ -810,27 +914,26 @@ def export_exponential_fit_to_csv(all_trends_by_index, save_path='plots_trend_ac
     return csv_path
 
 
-def generate_plots(all_trends_by_index, all_trend_sequences_by_index, save_path='plots_trend_acceleration'):
+def generate_plots(all_trends_by_index, save_path=OUTPUT_DIR):
+    """All figures and CSV tables of this script."""
     for index_name, df_trends_current_index in all_trends_by_index.items():
-        output_folder_for_index = os.path.join(save_path, index_name)
-        if not os.path.exists(output_folder_for_index):
-            os.makedirs(output_folder_for_index)
         plot_trend_duration_distribution(all_trends_by_index, save_path, index_name, plot_number=1)
         plot_trend_duration_distribution_exponential_fit(all_trends_by_index, save_path, index_name, plot_number=2)
+    plot_trend_duration_distribution_all_indices(all_trends_by_index, save_path)
+    plot_trend_duration_ccdf_all_indices(all_trends_by_index, save_path)
     export_geometric_fit_to_csv(all_trends_by_index, save_path)
     export_exponential_fit_to_csv(all_trends_by_index, save_path)
 
 def main():
+    """Load the data, find the trends and write the outputs."""
     all_prices_data, _ = download_financial_data()
     if not all_prices_data:
         return
-    all_trends_by_index, all_trend_sequences_by_index = precompute_trend_data(all_prices_data)
-    if not all_trends_by_index and not all_trend_sequences_by_index:
+    all_trends_by_index = precompute_trend_data(all_prices_data)
+    if not all_trends_by_index:
         return
-    save_directory = 'trend_duration_distribution_plots'
-    if not os.path.exists(save_directory):
-        os.makedirs(save_directory)
-    generate_plots(all_trends_by_index, all_trend_sequences_by_index, save_directory)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    generate_plots(all_trends_by_index, OUTPUT_DIR)
 
 if __name__ == "__main__":
     main()

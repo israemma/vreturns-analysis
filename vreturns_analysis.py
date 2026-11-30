@@ -1,22 +1,34 @@
 """
-VReturns Analysis Script
+Analysis of VReturns in four stock indices (DJIA, DAX, IPC, Nikkei).
 
+A trend is a maximal run of consecutive closing prices that never go down
+(uptrend) or never go up (downtrend). Inside a trend of duration k that
+starts at day m, the VReturn of day i is
+    VR_i = (log p[m+i] - log p[m]) / i,   i = 1, ..., k.
+Each trend also gives one TReturn, log p[m+k] - log p[m], and one
+TVReturn, TReturn / k.
+
+The script runs five modules and writes all figures and tables to
+vreturns_analysis_plots/:
+  1. Stationarity (ADF and Phillips-Perron tests) and autocorrelation.
+  2. Empirical distribution of the VReturns.
+  3. Descriptive statistics of daily returns, TReturns, VReturns and
+     TVReturns; kurtosis and standard deviation by trend duration; and how
+     much the mean return changes across trend durations.
+  4. Anomaly detection with an Extended Isolation Forest.
+  5. Tail-quantile ratio of positive and negative VReturns under
+     within-trend permutations of the daily log-returns.
 """
 
 import numpy as np
 import pandas as pd
 import pickle
 import os
-import csv
 import warnings
-import multiprocessing
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import matplotlib.lines as mlines
 from scipy import stats
-from scipy.special import gammainc, gammaincinv, gammaln
-from datetime import datetime
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 try:
@@ -69,15 +81,20 @@ plt.rcParams.update({
 # CONSTANTS
 # ═══════════════════════════════════════════════════════════════
 INDICES = ['DJIA', 'DAX', 'IPC', 'Nikkei']
+OUTPUT_DIR = 'vreturns_analysis_plots'   # all figures and tables of this script go here
 INDEX_COLORS = {'DJIA': '#1f77b4', 'DAX': '#d62728', 'IPC': '#2ca02c', 'Nikkei': '#ff7f0e'}
 INDEX_MARKERS = {'DJIA': 'o', 'DAX': 's', 'IPC': '^', 'Nikkei': 'D'}
 INDEX_LINESTYLES = {'DJIA': '-', 'DAX': '--', 'IPC': '-.', 'Nikkei': ':'}
+# Smaller fonts used for the anomaly-detection figures (time series and anomaly scores).
+ANOM_PLOT_STYLE = {'font.size': 14, 'axes.labelsize': 16, 'axes.titlesize': 18,
+                   'xtick.labelsize': 14, 'ytick.labelsize': 14, 'legend.fontsize': 13.5,
+                   'figure.titlesize': 20}
 INDEX_START_DATES = {'DJIA': '1992-01-02', 'DAX': '1992-01-02', 'IPC': '1992-01-02', 'Nikkei': '1992-01-06'}
 END_DATE = '2023-12-29'
 ASCENDING_COLOR = '#2ca02c'
 DESCENDING_COLOR = '#d62728'
 
-# Anomaly detection config
+# Anomaly detection: base window of ANOM_INITIAL_MONTHS, then an expanding window
 ANOM_SEED = 42
 ANOM_N_ESTIMATORS = 5000
 ANOM_MAX_SAMPLES = 2048
@@ -94,6 +111,7 @@ ANOM_CRISIS_PERIODS = [
 # UTILITIES
 # ═══════════════════════════════════════════════════════════════
 def fs_floor(figsize):
+    """Smallest legend font size allowed for a figure of the given size (inches)."""
     w = figsize[0]
     if w >= 14: return 14.0
     if w >= 9:  return 13.0
@@ -102,6 +120,7 @@ def fs_floor(figsize):
 
 def smart_legend(ax, fig, loc="best", ncol=1, title=None, markerscale=None,
                  fs_min=16.0, fs_max=30.0, fs_step=0.5):
+    """Place the legend in the emptiest corner of the axes, shrinking the font until it fits."""
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
     ax_inv = ax.transAxes.inverted()
@@ -174,6 +193,7 @@ def smart_legend(ax, fig, loc="best", ncol=1, title=None, markerscale=None,
     return best_leg
 
 def add_legend(ax, figsize, loc="best", ncol=1, title=None):
+    """Legend with a font size chosen from the figure width."""
     w = figsize[0]
     if w >= 14: fs = 13.5
     elif w >= 12: fs = 12.0
@@ -190,6 +210,7 @@ def add_legend(ax, figsize, loc="best", ncol=1, title=None):
 # DATA LOADING
 # ═══════════════════════════════════════════════════════════════
 def load_close_prices(data_folder='financial_data'):
+    """Cached closing prices of every index found in data_folder."""
     data = {}
     for name in INDICES:
         fn = os.path.join(data_folder, f'{name}_close.pkl')
@@ -201,6 +222,7 @@ def load_close_prices(data_folder='financial_data'):
     return data
 
 def download_if_missing(data):
+    """Download with yfinance the indices that are not cached."""
     if len(data) == len(INDICES):
         return data
     if not HAS_YFINANCE:
@@ -222,6 +244,7 @@ def download_if_missing(data):
     return data
 
 def filter_by_date(data):
+    """Keep the analysis period of every index."""
     end_dt = pd.to_datetime(END_DATE)
     filtered = {}
     for name, series in data.items():
@@ -231,6 +254,7 @@ def filter_by_date(data):
     return filtered
 
 def get_data():
+    """Closing prices of the four indices for the analysis period."""
     data = load_close_prices()
     data = download_if_missing(data)
     return filter_by_date(data)
@@ -238,25 +262,8 @@ def get_data():
 # ═══════════════════════════════════════════════════════════════
 # TREND IDENTIFICATION
 # ═══════════════════════════════════════════════════════════════
-def identify_trends_strict(prices):
-    """Strict inequalities, skip ties. Used by ACF, anomaly, histograms."""
-    if len(prices) < 2: return []
-    trends, current_dir, trend_start = [], None, 0
-    for i in range(1, len(prices)):
-        if prices[i] > prices[i-1]: direction = 'up'
-        elif prices[i] < prices[i-1]: direction = 'down'
-        else: continue
-        if current_dir is None:
-            current_dir, trend_start = direction, i-1
-        elif current_dir != direction:
-            trends.append({'start': trend_start, 'end': i-1, 'direction': current_dir})
-            current_dir, trend_start = direction, i-1
-    if current_dir is not None:
-        trends.append({'start': trend_start, 'end': len(prices)-1, 'direction': current_dir})
-    return trends
-
-def identify_trends_nonstrict(prices):
-    """Non-strict inequalities (>= <=). Used by observables, pdf_vreturns."""
+def identify_trends(prices):
+    """Maximal runs of prices that never go down ('up') or never go up ('down')."""
     trends = []
     i = 0
     while i < len(prices) - 1:
@@ -277,6 +284,7 @@ def identify_trends_nonstrict(prices):
 # VRETURN CALCULATIONS
 # ═══════════════════════════════════════════════════════════════
 def calc_all_VReturns(prices, trends):
+    """VReturns VR_i = (log p[s+i] - log p[s]) / i of every trend."""
     vrets = []
     for t in trends:
         s, e = t['start'], t['end']
@@ -291,33 +299,15 @@ def calc_all_VReturns(prices, trends):
                 vrets.append((np.log(prices[idx]) - lps) / i)
     return np.array(vrets)
 
-def calc_all_TVReturns(prices, trends):
-    tvrets = []
-    for t in trends:
-        s, e = t['start'], t['end']
-        dur = e - s
-        if dur < 1: continue
-        ps, pe = prices[s], prices[e]
-        if ps <= 0 or pe <= 0: continue
-        tvrets.append((np.log(pe) - np.log(ps)) / dur)
-    return np.array(tvrets)
-
-def calc_all_TReturns(prices, trends):
-    trets = []
-    for t in trends:
-        s, e = t['start'], t['end']
-        ps, pe = prices[s], prices[e]
-        if ps <= 0 or pe <= 0: continue
-        trets.append(np.log(pe) - np.log(ps))
-    return np.array(trets)
-
 def compute_histogram_linear(data_sorted, n_bins=200, range_=None):
+    """Histogram with uniform bins."""
     if len(data_sorted) == 0: return np.array([]), np.array([])
     counts, edges = np.histogram(data_sorted, bins=n_bins, range=range_)
     centers = 0.5 * (edges[:-1] + edges[1:])
     return centers, counts
 
 def compute_histogram_sinh(data_sorted, n_bins=1000, scale=50000.0):
+    """Histogram with bins uniform in asinh(scale * x): fine near zero, wide in the tails."""
     if len(data_sorted) == 0: return np.array([]), np.array([])
     x_min, x_max = data_sorted.min(), data_sorted.max()
     z_min = np.arcsinh(x_min * scale)
@@ -332,6 +322,7 @@ def compute_histogram_sinh(data_sorted, n_bins=1000, scale=50000.0):
 # MODULE 1: ACF STATIONARITY
 # ═══════════════════════════════════════════════════════════════
 def _acf_calculate_statistics(data, max_lags=50):
+    """ACF with 95% bands, ADF, Phillips-Perron and Ljung-Box statistics."""
     if len(data) < max_lags + 1: max_lags = len(data) - 1
     acf_values, confint = acf(data, nlags=max_lags, alpha=0.05, fft=True)
     try:
@@ -358,25 +349,33 @@ def _acf_calculate_statistics(data, max_lags=50):
             'lb_statistic': lb_stat, 'lb_pvalue': lb_p, 'n_observations': len(data)}
 
 def _acf_plot(vreturns_by_index, output_dir):
-    fig, ax = plt.subplots(figsize=(20, 10))
+    """ACF of the signed and absolute VReturns of every index."""
+    fig, axes = plt.subplots(1, 2, figsize=(24, 7.5))
     max_lags = 50
     stats_summary = {}
-    for name in INDICES:
-        if name not in vreturns_by_index or len(vreturns_by_index[name]) == 0: continue
-        acf_stats = _acf_calculate_statistics(vreturns_by_index[name], max_lags)
-        stats_summary[name] = acf_stats
-        lags = np.arange(len(acf_stats['acf_values']))
-        ax.plot(lags, acf_stats['acf_values'], marker='.', linestyle=INDEX_LINESTYLES[name],
-                color=INDEX_COLORS[name], markersize=6, linewidth=1.5, label=name)
-    ax.set_xlabel('Lag', fontsize=28); ax.set_ylabel('Autocorrelation', fontsize=28)
-    ax.grid(True, alpha=0.3); ax.set_xlim(0, max_lags); ax.set_ylim(-0.1, 1.05)
-    smart_legend(ax, fig, loc='upper right', fs_min=fs_floor(fig.get_size_inches()))
+    for ax, transform, title in [(axes[0], lambda v: v, '(a) Signed VReturns'),
+                                 (axes[1], np.abs, '(b) Absolute |VReturns|')]:
+        for name in INDICES:
+            if name not in vreturns_by_index or len(vreturns_by_index[name]) == 0: continue
+            series = transform(np.asarray(vreturns_by_index[name]))
+            acf_stats = _acf_calculate_statistics(series, max_lags)
+            if title.startswith('(a)'):
+                stats_summary[name] = acf_stats
+            lags = np.arange(len(acf_stats['acf_values']))
+            ax.plot(lags, acf_stats['acf_values'], marker='.', linestyle=INDEX_LINESTYLES[name],
+                    color=INDEX_COLORS[name], markersize=6, linewidth=1.5, label=name)
+        ax.set_title(title, fontsize=30)
+        ax.set_xlabel('Lag', fontsize=28); ax.set_ylabel('Autocorrelation', fontsize=28)
+        ax.grid(True, alpha=0.3); ax.set_xlim(0, max_lags); ax.set_ylim(-0.1, 1.05)
+        ax.legend(loc='upper right', fontsize=17, frameon=True, framealpha=0.92, edgecolor='0.6', fancybox=False,
+                  borderpad=0.9, labelspacing=0.6, handlelength=3.0, markerscale=1.5)
     plt.tight_layout()
     fp = os.path.join(output_dir, 'ACF_VReturns.png')
-    plt.savefig(fp, dpi=300, bbox_inches='tight', facecolor='white'); plt.close()
+    plt.savefig(fp, dpi=400, bbox_inches='tight', facecolor='white'); plt.close()
     return fp, stats_summary
 
 def _acf_export_csv(stats_summary, output_dir):
+    """Table of the unit-root tests."""
     rows = []
     for name, s in stats_summary.items():
         rows.append({'Index': name, 'Sample Size': s['n_observations'],
@@ -391,18 +390,19 @@ def _acf_export_csv(stats_summary, output_dir):
     return fp
 
 def run_acf_stationarity(data):
+    """Module 1: unit-root tests and autocorrelation of the VReturns."""
     if not HAS_STATSMODELS:
         print("  [ACF] SKIPPED - statsmodels not available"); return
     print("\n" + "="*60)
     print("  MODULE: ACF Stationarity Analysis")
     print("="*60)
-    output_dir = "acf_stationarity_vreturns"
+    output_dir = OUTPUT_DIR
     os.makedirs(output_dir, exist_ok=True)
     vrets = {}
     for name, series in data.items():
         if series.empty: continue
         prices = series.values.flatten()
-        trends = identify_trends_strict(prices)
+        trends = identify_trends(prices)
         vrets[name] = calc_all_VReturns(prices, trends)
         print(f"  [{name}] VReturns: {len(vrets[name])}")
     plot_path, stats_summary = _acf_plot(vrets, output_dir)
@@ -417,21 +417,10 @@ def run_acf_stationarity(data):
 # MODULE 2: PDF EMPIRICAL (all indices)
 # ═══════════════════════════════════════════════════════════════
 def _pdf_extract_vreturns(prices):
+    """All VReturns of a price series."""
     p = np.ravel(prices.values)
-    trends = []
-    i = 0
-    while i < len(p) - 1:
-        j = i + 1
-        while j < len(p) and p[j] >= p[j-1]: j += 1
-        if j - 1 > i:
-            trends.append({'start': i, 'end': j-1, 'direction': 'up'}); i = j-1; continue
-        k = i + 1
-        while k < len(p) and p[k] <= p[k-1]: k += 1
-        if k - 1 > i:
-            trends.append({'start': i, 'end': k-1, 'direction': 'down'}); i = k-1; continue
-        i += 1
     vret = []
-    for tr in trends:
+    for tr in identify_trends(p):
         s, e = tr['start'], tr['end']
         lps = np.log(p[s])
         for ii in range(1, (e - s) + 1):
@@ -439,10 +428,11 @@ def _pdf_extract_vreturns(prices):
     return np.array(vret)
 
 def run_pdf_empirical(data):
+    """Module 2: empirical distribution of the VReturns with linear and asinh bins."""
     print("\n" + "="*60)
     print("  MODULE: PDF Empirical (All Indices)")
     print("="*60)
-    output_dir = "pdf_vreturns_empirical_all_indices"
+    output_dir = OUTPUT_DIR
     os.makedirs(output_dir, exist_ok=True)
     vret_data = {}
     for name, prices in data.items():
@@ -482,10 +472,11 @@ def run_pdf_empirical(data):
 # MODULE 3: OBSERVABLES (Kurtosis & Std by Duration)
 # ═══════════════════════════════════════════════════════════════
 def _obs_compute_returns(prices_series):
+    """Daily returns, TReturns, TVReturns and VReturns, and TReturns/TVReturns by duration (1-10)."""
     prices_arr = np.nan_to_num(prices_series.values.flatten(), nan=0.0)
     daily = np.log(prices_arr[1:] / prices_arr[:-1])
     daily = daily[~np.isnan(daily)]
-    trends = identify_trends_nonstrict(prices_arr)
+    trends = identify_trends(prices_arr)
     t_ret, tv_ret, v_ret = [], [], []
     t_dur = {d: [] for d in range(1, 11)}
     tv_dur = {d: [] for d in range(1, 11)}
@@ -506,6 +497,7 @@ def _obs_compute_returns(prices_series):
     return daily, np.array(t_ret), np.array(tv_ret), np.array(v_ret), t_dur, tv_dur
 
 def _obs_calc_stats(data):
+    """n, mean, std, standard error of the mean, skewness and excess kurtosis with their standard errors."""
     if len(data) == 0: return 0, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan
     n = len(data); m = np.mean(data); s = np.std(data, ddof=1)
     se = s/np.sqrt(n) if n > 0 else np.nan
@@ -513,11 +505,44 @@ def _obs_calc_stats(data):
     ku = stats.kurtosis(data, bias=False, fisher=True); se_ku = np.sqrt(24.0/n) if n > 0 else np.nan
     return n, m, s, se, sk, se_sk, ku, se_ku
 
+def _obs_mean_ratio_by_duration(data, output_dir, min_trends=20):
+    """For each index and direction, ratio between the largest and smallest
+    mean return across trend durations, using only durations with at least
+    `min_trends` trends. Done for TReturns, TVReturns and VReturns."""
+    rows = []
+    for name in INDICES:
+        if name not in data: continue
+        prices = np.asarray(data[name].dropna().values, float).ravel()
+        lp = np.log(prices)
+        by_k = {'up': {}, 'down': {}}
+        for t in identify_trends(prices):
+            s, k = t['start'], t['end'] - t['start']
+            tr = lp[t['end']] - lp[s]
+            vr = [(lp[s + j] - lp[s]) / j for j in range(1, k + 1)]
+            by_k[t['direction']].setdefault(k, []).append((tr, tr / k, vr))
+        for direction in ['up', 'down']:
+            ks = sorted(k for k, v in by_k[direction].items() if len(v) >= min_trends)
+            m_tr = [abs(np.mean([x[0] for x in by_k[direction][k]])) for k in ks]
+            m_tv = [abs(np.mean([x[1] for x in by_k[direction][k]])) for k in ks]
+            m_vr = [abs(np.mean(np.concatenate([x[2] for x in by_k[direction][k]]))) for k in ks]
+            rows.append({'Index': name, 'Direction': direction, 'Durations': f'1-{max(ks)}',
+                         'TReturns ratio': max(m_tr) / min(m_tr),
+                         'TVReturns ratio': max(m_tv) / min(m_tv),
+                         'VReturns ratio': max(m_vr) / min(m_vr)})
+    df = pd.DataFrame(rows)
+    fp = os.path.join(output_dir, 'mean_ratio_by_duration.csv')
+    df.to_csv(fp, index=False, float_format='%.4f')
+    print(f"  Mean ratio by duration (>= {min_trends} trends): "
+          f"TReturns {df['TReturns ratio'].min():.1f}-{df['TReturns ratio'].max():.1f}, "
+          f"VReturns {df['VReturns ratio'].min():.2f}-{df['VReturns ratio'].max():.2f}")
+    print(f"  Table saved: {fp}")
+
 def run_observables(data):
+    """Module 3: descriptive statistics, and kurtosis and std by trend duration."""
     print("\n" + "="*60)
     print("  MODULE: Observables (Kurtosis & Std by Duration)")
     print("="*60)
-    output_dir = "observables_kurtosis_std_by_duration"
+    output_dir = OUTPUT_DIR
     os.makedirs(output_dir, exist_ok=True)
     table_rows = []
     plot_t_kurt = {i: [] for i in INDICES}; plot_tv_kurt = {i: [] for i in INDICES}
@@ -587,122 +612,16 @@ def run_observables(data):
     fp4 = os.path.join(output_dir, 'Standard_Deviation_by_Duration.png')
     fig4.savefig(fp4, dpi=300, bbox_inches='tight'); plt.close(fig4)
     print(f"  Std plot: {fp4}")
+    _obs_mean_ratio_by_duration(data, output_dir)
 
 # ═══════════════════════════════════════════════════════════════
-# MODULE 4: COLLAPSE BY MU
-# ═══════════════════════════════════════════════════════════════
-def _collapse_extract_trends(prices):
-    p = prices.values
-    if len(p) < 2: return p, []
-    trends, cur, start = [], None, 0
-    for i in range(1, len(p)):
-        if p[i] > p[i-1]: d = 'up'
-        elif p[i] < p[i-1]: d = 'down'
-        else: continue
-        if cur is None: cur, start = d, i-1
-        elif cur != d:
-            trends.append({'start': start, 'end': i-1, 'direction': cur})
-            cur, start = d, i-1
-    if cur is not None:
-        trends.append({'start': start, 'end': len(p)-1, 'direction': cur})
-    return p, trends
-
-def _collapse_compute_quantities(p, trends):
-    S_l, V_l, r_l, i_l, L_l = [], [], [], [], []
-    for tr in trends:
-        s, e = tr['start'], tr['end']
-        L = e - s
-        if L < 1: continue
-        lps = np.log(p[s])
-        for ii in range(1, L+1):
-            Si = np.log(p[s+ii]) - lps
-            S_l.append(Si); V_l.append(Si/ii)
-            r_l.append(np.log(p[s+ii]) - np.log(p[s+ii-1]))
-            i_l.append(ii); L_l.append(L)
-    return (np.array(S_l), np.array(V_l), np.array(r_l),
-            np.array(i_l, dtype=int), np.array(L_l, dtype=int))
-
-def _paper_mode(vals, n_bins=80):
-    vals = np.asarray(vals)
-    vals = vals[vals != 0]
-    if len(vals) < 5: return np.nan
-    av = np.abs(vals)
-    counts, edges = np.histogram(av, bins=n_bins)
-    if counts.max() == 0: return np.nan
-    j = int(np.argmax(counts))
-    return float(0.5 * (edges[j] + edges[j+1]))
-
-def run_collapse_by_mu(data):
-    print("\n" + "="*60)
-    print("  MODULE: VReturns Collapse by Mu")
-    print("="*60)
-    output_dir = 'vreturns_collapse_by_mu'
-    os.makedirs(output_dir, exist_ok=True)
-    quantities, mu_table = {}, {}
-    for name in INDICES:
-        if name not in data or data[name].empty: continue
-        p, trends = _collapse_extract_trends(data[name])
-        S, V, r, istep, L = _collapse_compute_quantities(p, trends)
-        quantities[name] = {'S': S, 'V': V, 'r_inside': r, 'i': istep, 'L': L}
-        print(f"  [{name}] {len(trends)} trends, {len(S)} pairs")
-        r_nz = r[r != 0]
-        mu_table[name] = (float(np.mean(r_nz[r_nz > 0])), float(np.mean(np.abs(r_nz[r_nz < 0]))),
-                          float(np.mean(np.abs(r_nz))))
-    # Build plot
-    n_bins_mode = 80
-    mode_table = {}
-    for name in INDICES:
-        if name not in quantities or name not in mu_table: continue
-        V = quantities[name]['V']; V = V[V != 0]; mu = mu_table[name][2]
-        mode_table[name] = {
-            'mode_pos_raw': _paper_mode(V[V > 0], n_bins_mode),
-            'mode_neg_raw_abs': _paper_mode(V[V < 0], n_bins_mode),
-            'mode_pos_over_mu': _paper_mode(V[V > 0] / mu, n_bins_mode),
-            'mode_neg_over_mu_abs': _paper_mode(V[V < 0] / mu, n_bins_mode),
-        }
-    fig, ax = plt.subplots(1, 1, figsize=(18, 10))
-    for name in INDICES:
-        if name not in quantities or name not in mu_table: continue
-        V = quantities[name]['V']; V = V[V != 0]; mu = mu_table[name][2]
-        c, n = compute_histogram_linear(V / mu, n_bins=300, range_=(-8, 8))
-        m = n > 0
-        ax.scatter(c[m], n[m], color=INDEX_COLORS[name], marker=INDEX_MARKERS[name],
-                   s=18, alpha=0.8, edgecolors='none', label=name)
-    ax.set_yscale('log'); ax.set_ylim(bottom=0.5)
-    ax.set_xlabel(r'$V_i / \mu$', fontsize=28); ax.set_ylabel('Counts (log)', fontsize=28)
-    ax.grid(True, which='both', ls='--', alpha=0.3)
-    ax.legend(loc='upper right', fontsize=26, frameon=True, framealpha=0.92, edgecolor='0.6',
-              fancybox=False, borderpad=0.5, labelspacing=0.4, handlelength=1.6,
-              handletextpad=0.5, borderaxespad=0.4, markerscale=2.5)
-    fig.tight_layout()
-    fp = os.path.join(output_dir, 'EXP7_collapse_by_mu.png')
-    fig.savefig(fp, dpi=200, bbox_inches='tight'); plt.close(fig)
-    print(f"  Plot: {fp}")
-    # CSV
-    csv_path = os.path.join(output_dir, 'EXP7_peaks_and_mu.csv')
-    with open(csv_path, 'w', newline='') as f:
-        w = csv.writer(f)
-        w.writerow(['index', 'mu_pos', 'mu_neg', 'mu_all', 'mode_pos_raw', 'mode_neg_raw',
-                     'mode_pos_over_mu', 'mode_neg_over_mu'])
-        for name in INDICES:
-            if name not in mu_table or name not in mode_table: continue
-            mp, mn, ma = mu_table[name]; md = mode_table[name]
-            w.writerow([name, f'{mp:.6f}', f'{mn:.6f}', f'{ma:.6f}',
-                        f'{md["mode_pos_raw"]:.6f}', f'{-md["mode_neg_raw_abs"]:.6f}',
-                        f'{md["mode_pos_over_mu"]:.4f}', f'{-md["mode_neg_over_mu_abs"]:.4f}'])
-        if mode_table:
-            avg_p = np.nanmean([m['mode_pos_over_mu'] for m in mode_table.values()])
-            avg_n = np.nanmean([m['mode_neg_over_mu_abs'] for m in mode_table.values()])
-            w.writerow([]); w.writerow(['AVERAGE', '', '', '', '', '', f'{avg_p:.4f}', f'{-avg_n:.4f}'])
-    print(f"  CSV:  {csv_path}")
-
-# ═══════════════════════════════════════════════════════════════
-# MODULE 5: ANOMALY DETECTION (Isolation Forest)
+# MODULE 4: ANOMALY DETECTION (Isolation Forest)
 # ═══════════════════════════════════════════════════════════════
 def _anom_calc_daily_vreturns(prices_series):
+    """Absolute VReturns in date order, with the direction of their trend."""
     prices = prices_series.values.astype(float)
     dates = prices_series.index
-    trends = identify_trends_strict(prices)
+    trends = identify_trends(prices)
     val_l, date_l, type_l = [], [], []
     for t in trends:
         s, e = t['start'], t['end']
@@ -719,6 +638,7 @@ def _anom_calc_daily_vreturns(prices_series):
                          'trend_type': np.array(type_l).flatten()}).sort_values('date').reset_index(drop=True)
 
 def _anom_calc_abs_log_returns(prices_series):
+    """Absolute daily log-returns in date order, with their sign."""
     prices = prices_series.values.astype(float).flatten()
     dates = prices_series.index
     lr = np.log(prices[1:] / prices[:-1])
@@ -726,6 +646,7 @@ def _anom_calc_abs_log_returns(prices_series):
     return pd.DataFrame({'date': dates[1:], 'value': np.abs(lr).flatten(), 'trend_type': types})
 
 def _anom_extract_features(values):
+    """Eight distribution descriptors of a sample."""
     if len(values) < 5: return np.zeros(8, dtype=np.float32)
     return np.array([float(np.mean(values)), float(np.std(values, ddof=1)) + 1e-12,
                      float(stats.skew(values)), float(stats.kurtosis(values)),
@@ -734,6 +655,7 @@ def _anom_extract_features(values):
                      float(np.max(np.abs(values)))], dtype=np.float32)
 
 def _anom_run_iforest(deltas):
+    """Anomaly scores and flags of the impact vectors (top ANOM_CONTAMINATION flagged)."""
     if len(deltas) < 10:
         return np.full(len(deltas), np.nan), np.zeros(len(deltas), dtype=int)
     X = RobustScaler().fit_transform(deltas)
@@ -750,9 +672,10 @@ def _anom_run_iforest(deltas):
         return -clf.score_samples(X), (clf.predict(X) == -1).astype(int)
 
 def _anom_analyse(index_name, df_data):
+    """Impact vectors |f_t - f_(t-1)| of the expanding-window descriptors, and their anomaly scores."""
     if df_data is None or len(df_data) < 100: return None
-    t_1yr = df_data['date'].min() + pd.DateOffset(months=ANOM_INITIAL_MONTHS)
-    start_idx = (df_data['date'] <= t_1yr).sum()
+    t_base = df_data['date'].min() + pd.DateOffset(months=ANOM_INITIAL_MONTHS)
+    start_idx = (df_data['date'] <= t_base).sum()
     if start_idx < 10: return None
     vals = df_data['value'].values.astype(np.float64)
     dates, types = df_data['date'].values, df_data['trend_type'].values
@@ -766,7 +689,13 @@ def _anom_analyse(index_name, df_data):
     return pd.DataFrame({'index': index_name, 'date': ed, 'trend_type': et,
                          'if_score': scores, 'is_anomaly': labels})
 
-def _anom_plot_deltas(all_dfs, path, filename, label_type="VReturns", add_spikes=False):
+def _anom_plot_deltas(all_dfs, path, filename, add_spikes=False):
+    """Anomaly scores of every index over time."""
+    with plt.rc_context(ANOM_PLOT_STYLE):
+        _anom_plot_deltas_body(all_dfs, path, filename, add_spikes)
+
+def _anom_plot_deltas_body(all_dfs, path, filename, add_spikes=False):
+    """Draw the anomaly-score figure."""
     fig, axes = plt.subplots(len(INDICES), 1, figsize=(12, 3.5*len(INDICES)), sharex=True)
     for i, name in enumerate(INDICES):
         ax = axes[i]; df = all_dfs.get(name)
@@ -788,17 +717,24 @@ def _anom_plot_deltas(all_dfs, path, filename, label_type="VReturns", add_spikes
             if au.any(): ax.scatter(s.index[au], s[au], color=ASCENDING_COLOR, edgecolors='black', lw=0.8, s=20, zorder=5)
             if ad.any(): ax.scatter(s.index[ad], s[ad], color=DESCENDING_COLOR, edgecolors='black', lw=0.8, s=20, zorder=5)
         thr = np.percentile(s.dropna(), (1.0 - ANOM_CONTAMINATION)*100)
-        ax.axhline(thr, color='darkred', ls='--', lw=1, label='Threshold' if i == 0 else "")
+        ax.axhline(thr, color='darkred', ls='--', lw=1, label='Threshold (all subplots)' if i == 0 else "")
         ymax = s.max()*1.2 if len(s) > 0 else 1
         for cn, cs, ce in ANOM_CRISIS_PERIODS:
             ax.axvspan(pd.Timestamp(cs), pd.Timestamp(ce), alpha=0.12, color='orange', zorder=0)
             ax.text(pd.Timestamp(cs), ymax*0.85, cn, fontsize=8, color='darkorange', rotation=90)
-        ax.set_ylim(0, ymax); ax.set_title(f'{name}'); ax.set_ylabel('Score'); ax.grid(True, alpha=0.3)
+        ax.set_ylim(0, ymax); ax.set_title(f'{name} (Base start: {df.index[0].date()})')
+        ax.set_ylabel('Anomaly Score (Deltas)'); ax.grid(True, alpha=0.3)
         if i == 0: ax.legend(loc="best", ncol=3, markerscale=3.0)
     plt.tight_layout()
     plt.savefig(os.path.join(path, filename), dpi=200, bbox_inches='tight'); plt.close()
 
 def _anom_plot_vreturns(all_vr, path):
+    """Absolute VReturns of every index over time."""
+    with plt.rc_context(ANOM_PLOT_STYLE):
+        _anom_plot_vreturns_body(all_vr, path)
+
+def _anom_plot_vreturns_body(all_vr, path):
+    """Draw the absolute VReturns figure."""
     fig, axes = plt.subplots(len(INDICES), 1, figsize=(14, 3.5*len(INDICES)), sharex=True)
     for i, name in enumerate(INDICES):
         ax = axes[i]; df = all_vr.get(name)
@@ -808,16 +744,17 @@ def _anom_plot_vreturns(all_vr, path):
         ax.vlines(df.index[um], 0, df['value'][um], color=ASCENDING_COLOR, alpha=0.4, lw=0.8, zorder=1)
         ax.vlines(df.index[dm], 0, df['value'][dm], color=DESCENDING_COLOR, alpha=0.4, lw=0.8, zorder=1)
         ax.scatter(df.index[um], df['value'][um], color=ASCENDING_COLOR, s=2, alpha=0.4, zorder=2,
-                   label='Uptrend' if i == 0 else "")
+                   label='Uptrend (all subplots)' if i == 0 else "")
         ax.scatter(df.index[dm], df['value'][dm], color=DESCENDING_COLOR, s=2, alpha=0.4, zorder=2,
-                   label='Downtrend' if i == 0 else "")
+                   label='Downtrend (all subplots)' if i == 0 else "")
         ax.set_ylim(0, df['value'].max()*1.15 if len(df) > 0 else 1)
         ax.set_title(name); ax.set_ylabel('|VReturn|'); ax.grid(True, alpha=0.3)
-        if i == 0: smart_legend(ax, fig, loc="best", ncol=2, markerscale=4.0, fs_min=20.0, fs_max=30.0)
+        if i == 0: smart_legend(ax, fig, loc="best", ncol=2, markerscale=4.0, fs_min=9.0, fs_max=18.0)
     plt.tight_layout()
-    plt.savefig(os.path.join(path, 'vreturns_cronologicos.png'), dpi=200, bbox_inches='tight'); plt.close()
+    plt.savefig(os.path.join(path, 'vreturns_chronological.png'), dpi=200, bbox_inches='tight'); plt.close()
 
 def _anom_plot_acf(all_vr, path, lags=150):
+    """ACF of the absolute VReturns of every index up to `lags`."""
     fig, axes = plt.subplots(2, 2, figsize=(15, 12)); axes = axes.flatten()
     for i, name in enumerate(INDICES):
         ax = axes[i]; df = all_vr.get(name)
@@ -835,9 +772,10 @@ def _anom_plot_acf(all_vr, path, lags=150):
         ax.set_ylim(-0.1, 1.05); ax.set_xlim(-2, lags+2); ax.grid(True, alpha=0.2, ls=':')
         add_legend(ax, figsize=(15, 12), loc="best")
     plt.tight_layout()
-    plt.savefig(os.path.join(path, 'acf_vreturns.png'), dpi=200, bbox_inches='tight'); plt.close()
+    plt.savefig(os.path.join(path, 'ACF_abs_VReturns_by_index.png'), dpi=200, bbox_inches='tight'); plt.close()
 
 def _anom_plot_log_returns(data, path):
+    """Daily log-returns of every index over time."""
     fig, axes = plt.subplots(len(INDICES), 1, figsize=(14, 3.5*len(INDICES)), sharex=True)
     fig.suptitle('Daily Logarithmic Returns by Index')
     for i, name in enumerate(INDICES):
@@ -850,9 +788,10 @@ def _anom_plot_log_returns(data, path):
         ax.set_ylim(-m*1.1, m*1.1); ax.set_title(name); ax.set_ylabel('Log-Return'); ax.grid(True, alpha=0.3)
         add_legend(ax, figsize=(14, 3.5*len(INDICES)), loc="best")
     plt.tight_layout()
-    plt.savefig(os.path.join(path, 'log_returns_diarios.png'), dpi=200); plt.close()
+    plt.savefig(os.path.join(path, 'daily_log_returns.png'), dpi=200); plt.close()
 
 def run_anomaly_detection(data):
+    """Module 4: Extended Isolation Forest on the daily impact vectors."""
     if not HAS_SKLEARN:
         print("  [ANOMALY] SKIPPED - sklearn not available"); return
     if not HAS_STATSMODELS:
@@ -860,7 +799,7 @@ def run_anomaly_detection(data):
     print("\n" + "="*60)
     print("  MODULE: Anomaly Detection (Isolation Forest)")
     print("="*60)
-    save_path = 'anomaly_detection_iforest_vreturns'
+    save_path = OUTPUT_DIR
     os.makedirs(save_path, exist_ok=True)
     np.random.seed(ANOM_SEED)
     alg = "Extended IF (isotree)" if HAS_ISOTREE else "IF (sklearn)"
@@ -877,122 +816,118 @@ def run_anomaly_detection(data):
             n = rf[f]; results_ret[n] = f.result(); print(f"  Returns done: {n}")
     valid_vr = [df for df in results_vr.values() if df is not None and not df.empty]
     if valid_vr:
-        _anom_plot_deltas(results_vr, save_path, 'daily_delta_iforest_VRETURNS.png', "VReturns")
+        _anom_plot_deltas(results_vr, save_path, 'daily_delta_iforest_VRETURNS.png')
         _anom_plot_vreturns(all_vr, save_path)
         _anom_plot_acf(all_vr, save_path)
         pd.concat(valid_vr).to_csv(os.path.join(save_path, 'daily_deltas_vreturns.csv'), index=False)
     valid_ret = [df for df in results_ret.values() if df is not None and not df.empty]
     if valid_ret:
-        _anom_plot_deltas(results_ret, save_path, 'daily_delta_iforest_RETURNS.png', "Returns", add_spikes=True)
+        _anom_plot_deltas(results_ret, save_path, 'daily_delta_iforest_RETURNS.png', add_spikes=True)
         _anom_plot_log_returns(data, save_path)
         pd.concat(valid_ret).to_csv(os.path.join(save_path, 'daily_deltas_returns.csv'), index=False)
     print(f"  Results in: {save_path}/")
 
 # ═══════════════════════════════════════════════════════════════
-# MODULE 6: HISTOGRAMS BY DURATION
+# MODULE 5: QUANTILE ASYMMETRY SWEEP (role of the largest daily move)
 # ═══════════════════════════════════════════════════════════════
-def _hist_calc_VRet_by_dur(prices, trends, tgt=[1,2,3,4,5,6,7,8,9]):
-    vr = {d: [] for d in tgt}
-    for t in trends:
-        s, e = t['start'], t['end']; dur = e - s
-        if dur < 1 or prices[s] <= 0: continue
-        lps = np.log(prices[s])
-        for i in range(1, dur+1):
-            idx = s + i
-            if idx < len(prices) and prices[idx] > 0 and dur in tgt:
-                vr[dur].append((np.log(prices[idx]) - lps) / i)
-    return {d: np.array(v) for d, v in vr.items()}
+QS_QUANTILES = np.array([0.80, 0.85, 0.90, 0.92, 0.94, 0.95, 0.96, 0.97, 0.98, 0.985,
+                         0.99, 0.992, 0.994, 0.995, 0.996, 0.997, 0.998, 0.999])
+QS_N_REPLICATES = 200
+QS_SEED = 42
+QS_STRONG_TAIL = 1.05   # R_obs >= 1.05 defines the strong-tail quantiles
 
-def _hist_calc_TVRet_by_dur(prices, trends, tgt=[1,2,3,4,5,6,7,8,9]):
-    tv = {d: [] for d in tgt}
-    for t in trends:
-        s, e = t['start'], t['end']; dur = e - s
-        if dur < 1 or dur not in tgt: continue
-        ps, pe = prices[s], prices[e]
-        if ps <= 0 or pe <= 0: continue
-        tv[dur].append((np.log(pe) - np.log(ps)) / dur)
-    return {d: np.array(v) for d, v in tv.items()}
+def _qs_trend_logreturns(prices):
+    """Inner daily log-returns of every non-strict uninterrupted trend with k >= 2."""
+    lp = np.log(prices)
+    out = []
+    for t in identify_trends(prices):
+        s, e = t['start'], t['end']
+        if e - s >= 2:
+            out.append(np.diff(lp[s:e+1]))
+    return out
 
-def _hist_calc_TRet_by_dur(prices, trends, tgt=[1,2,3,4,5,6,7,8,9]):
-    tr = {d: [] for d in tgt}
-    for t in trends:
-        s, e = t['start'], t['end']; dur = e - s
-        if dur < 1 or dur not in tgt: continue
-        ps, pe = prices[s], prices[e]
-        if ps <= 0 or pe <= 0: continue
-        tr[dur].append(np.log(pe) - np.log(ps))
-    return {d: np.array(v) for d, v in tr.items()}
+def _qs_ratio(trend_returns, qs):
+    """R(q) = Q_q(V+) / Q_q(|V-|) with V_i = (r_1 + ... + r_i) / i."""
+    v = np.concatenate([np.cumsum(r) / np.arange(1, len(r) + 1) for r in trend_returns])
+    return np.quantile(v[v > 0], qs) / np.quantile(-v[v < 0], qs)
 
-def _hist_plot_4x3(vr_di, tvr_di, tr_di, all_vr, all_tvr, all_tr, save_path):
-    os.makedirs(save_path, exist_ok=True)
-    dur_colors = {1:'#1f77b4', 2:'#ff7f0e', 3:'#2ca02c', 4:'#d62728',
-                  5:'#9467bd', 6:'#8c564b', 7:'#e377c2', 8:'#7f7f7f', 9:'#bcbd22'}
-    all_color = '#000000'
-    tgt_d = [1, 3, 6, 9]
-    manual_locs = {(0,0):"upper left",(0,1):"upper left",(1,1):"upper right",
-                   (2,1):"upper right",(3,1):"upper left",(1,2):"upper left",(3,2):"upper left"}
-    fig, axes = plt.subplots(4, 3, figsize=(24, 20))
-    for i, name in enumerate(INDICES):
-        for col, (by_dur, all_data, xlabel, title_sfx) in enumerate([
-            (vr_di, all_vr, 'VReturns', 'VReturns'),
-            (tvr_di, all_tvr, 'TVReturns', 'TVReturns'),
-            (tr_di, all_tr, 'TReturns', 'TReturns')]):
-            ax = axes[i, col]
-            if name not in by_dur: ax.text(0.5,0.5,'No Data',ha='center',va='center',transform=ax.transAxes); continue
-            bd = by_dur[name]
-            all_vals = []
-            for d in tgt_d:
-                if len(bd[d]) > 0: all_vals.extend(bd[d])
-            if name in all_data and len(all_data[name]) > 0:
-                all_vals.extend(all_data[name])
-            if not all_vals: ax.text(0.5,0.5,'No Data',ha='center',va='center',transform=ax.transAxes); continue
-            bins = np.linspace(np.min(all_vals), np.max(all_vals), 100)
-            if name in all_data and len(all_data[name]) > 0:
-                ax.hist(all_data[name], bins=bins, histtype='step', color=all_color, lw=2.5, alpha=0.9,
-                        label=f'All data (n={len(all_data[name])})')
-            for d in tgt_d:
-                if len(bd[d]) > 0:
-                    ax.hist(bd[d], bins=bins, histtype='step', color=dur_colors[d], lw=2.0, alpha=0.8,
-                            label=f'{d} day (n={len(bd[d])})')
-            ax.set_xlabel(xlabel, fontsize=28); ax.set_ylabel('Frequency (log)', fontsize=28)
-            ax.set_yscale('log'); ax.set_title(f'{name} - {title_sfx}', fontsize=30)
-            loc = manual_locs.get((i, col), "best")
-            smart_legend(ax, fig, loc=loc, fs_min=fs_floor(fig.get_size_inches()))
-            ax.grid(True, alpha=0.3)
-    plt.tight_layout()
-    fp = os.path.join(save_path, 'combined_histograms_by_duration_4x3_log_y.png')
-    plt.savefig(fp, dpi=300, bbox_inches='tight'); plt.close()
-    return fp
+def _qs_relocate(r, pos, rng):
+    """Moves the log-return at position `pos` to a random position, keeping the others in order."""
+    r = list(r); x = r.pop(pos)
+    r.insert(rng.integers(0, len(r) + 1), x)
+    return np.array(r)
 
-def run_histograms_by_duration(data):
+def _qs_first_moved(r, rng):  return _qs_relocate(r, 0, rng)
+def _qs_second_moved(r, rng): return _qs_relocate(r, 1, rng)
+def _qs_max_moved(r, rng):    return _qs_relocate(r, int(np.argmax(np.abs(r))), rng)
+
+def _qs_others_permuted(r, rng):
+    """Keeps the largest-magnitude log-return in place and permutes the rest among themselves."""
+    m = int(np.argmax(np.abs(r)))
+    others = np.delete(r, m); rng.shuffle(others)
+    return np.insert(others, m, r[m])
+
+QS_CONFIGS = [  # (key, legend label, colour, linestyle, transformation)
+    ('first',  'First value moved',  '#1f77b4', '-',  _qs_first_moved),
+    ('second', 'Second value moved', '#ff7f0e', '-',  _qs_second_moved),
+    ('B',      'Others permuted',    '#2ca02c', '-.', _qs_others_permuted),
+    ('A',      'Maximum moved',      'crimson', '--', _qs_max_moved),
+]
+
+def run_quantile_asymmetry_sweep(data):
+    """Module 5: tail-quantile ratio R(q) under within-trend permutations."""
     print("\n" + "="*60)
-    print("  MODULE: Histograms by Duration")
+    print("  MODULE: Quantile Asymmetry Sweep (within-trend permutation tests)")
     print("="*60)
-    save_path = 'vreturns_histograms_by_duration'
-    tgt = [1,2,3,4,5,6,7,8,9]
-    vr_di, tvr_di, tr_di = {}, {}, {}
-    all_vr, all_tvr, all_tr = {}, {}, {}
-    for name, series in data.items():
-        if series.empty: continue
-        prices = series.values.flatten()
-        trends = identify_trends_strict(prices)
-        vr_di[name] = _hist_calc_VRet_by_dur(prices, trends, tgt)
-        tvr_di[name] = _hist_calc_TVRet_by_dur(prices, trends, tgt)
-        tr_di[name] = _hist_calc_TRet_by_dur(prices, trends, tgt)
-        all_vr[name] = calc_all_VReturns(prices, trends)
-        all_tvr[name] = calc_all_TVReturns(prices, trends)
-        all_tr[name] = calc_all_TReturns(prices, trends)
-        print(f"  [{name}] VR={len(all_vr[name])}, TVR={len(all_tvr[name])}, TR={len(all_tr[name])}")
-    fp = _hist_plot_4x3(vr_di, tvr_di, tr_di, all_vr, all_tvr, all_tr, save_path)
+    output_dir = OUTPUT_DIR
+    os.makedirs(output_dir, exist_ok=True)
+    qs = QS_QUANTILES
+    fig, axes = plt.subplots(2, 2, figsize=(18, 13), sharex=True)
+    rows = []
+    for ax, name in zip(axes.ravel(), INDICES):
+        if name not in data or data[name].empty: continue
+        trs = _qs_trend_logreturns(np.asarray(data[name].values, float).ravel())
+        r_obs = _qs_ratio(trs, qs)
+        strong = r_obs >= QS_STRONG_TAIL
+        rng = np.random.default_rng(QS_SEED)
+        for key, label, color, ls, transform in QS_CONFIGS:
+            reps = np.array([_qs_ratio([transform(r, rng) for r in trs], qs) for _ in range(QS_N_REPLICATES)])
+            mean = reps.mean(axis=0)
+            lo, hi = np.percentile(reps, [5, 95], axis=0)
+            ax.fill_between(qs, lo, hi, color=color, alpha=0.15, lw=0)
+            ax.plot(qs, mean, color=color, ls=ls, lw=2.0, label=label)
+            retained = np.mean((mean[strong] - 1) / (r_obs[strong] - 1)) if strong.any() else np.nan
+            rows.append({'Index': name, 'Configuration': label, 'Strong-tail quantiles': int(strong.sum()),
+                         'Retained excess asymmetry': retained})
+            print(f"  [{name}] {label:20s} R(0.999)={mean[-1]:.3f}  retained={retained:+.0%}")
+        ax.plot(qs, r_obs, 'o-', color='black', lw=2.0, ms=5, label='Observed', zorder=5)
+        ax.axhline(1.0, color='gray', ls='--', lw=1.2)
+        ax.set_title(name, fontsize=30)
+        ax.set_ylabel(r'$Q_q(VR^{(+)})/Q_q(|VR^{(-)}|)$', fontsize=28)
+        ax.grid(True, alpha=0.3)
+        print(f"  [{name}] Observed R(0.999)={r_obs[-1]:.3f}  strong-tail quantiles={int(strong.sum())}")
+    for ax in axes[1]:
+        ax.set_xlabel('Quantile $q$', fontsize=28)
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    order = [labels.index(l) for l in ['Observed'] + [c[1] for c in QS_CONFIGS]]
+    axes[0, 0].legend([handles[i] for i in order], [labels[i] for i in order], loc='lower left', fontsize=15,
+                      frameon=True, framealpha=0.92, edgecolor='0.6', fancybox=False)
+    plt.tight_layout()
+    fp = os.path.join(output_dir, 'quantile_asymmetry_sweep.png')
+    fig.savefig(fp, dpi=300, bbox_inches='tight'); plt.close(fig)
+    csv_path = os.path.join(output_dir, 'quantile_asymmetry_retained.csv')
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
     print(f"  Plot: {fp}")
+    print(f"  CSV:  {csv_path}")
 
 # ═══════════════════════════════════════════════════════════════
 # MAIN
 # ═══════════════════════════════════════════════════════════════
 def main():
+    """Run the five modules."""
     print("=" * 60)
-    print("  UNIFIED VRETURNS ANALYSIS")
-    print("  Running 6 analysis modules")
+    print("  VRETURNS ANALYSIS")
+    print("  Running 5 analysis modules")
     print("=" * 60)
 
     data = get_data()
@@ -1012,14 +947,11 @@ def main():
     # 3. Observables (Kurtosis & Std)
     run_observables(data)
 
-    # 4. Collapse by Mu
-    run_collapse_by_mu(data)
-
-    # 5. Anomaly Detection
+    # 4. Anomaly Detection
     run_anomaly_detection(data)
 
-    # 6. Histograms by Duration
-    run_histograms_by_duration(data)
+    # 5. Quantile Asymmetry Sweep
+    run_quantile_asymmetry_sweep(data)
 
     print("\n" + "=" * 60)
     print("  ALL MODULES COMPLETED")
